@@ -33,7 +33,23 @@ TTL_SECONDS = int(os.environ.get("TTL_SECONDS", "3600"))
 # or http://127.0.0.1:7890 (local Clash etc.). May contain credentials:
 # it is never sent to the browser, only "a default proxy is set" is shown.
 DEFAULT_PROXY = os.environ.get("PROXY_URL", "")
+# VPNGate pool state published by vpngate-pool service; used as fallback
+# attempts after the default proxy, or directly in "pool" mode.
+POOL_STATE = os.environ.get("POOL_STATE", "/opt/vpngate-pool/state.json")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def pool_proxies():
+    try:
+        state = json.loads(Path(POOL_STATE).read_text())
+        alive = [s["proxy"] for s in state.get("slots", [])
+                 if s.get("status") == "alive" and s.get("proxy")]
+    except Exception:
+        return []
+    if alive:  # rotate start point so load spreads across the pool
+        off = int(time.time()) % len(alive)
+        alive = alive[off:] + alive[:off]
+    return alive
 
 jobs = {}
 lock = threading.Lock()
@@ -82,18 +98,28 @@ def proxy_is_valid(proxy: str) -> bool:
     return url_is_public(f"http://{p.hostname}")
 
 
-def resolve_proxy(mode: str, custom: str):
-    """Return (proxy, error). proxy is a URL, "" for forced direct
-    (yt-dlp --proxy "" ignores proxy env vars), or None to inherit
-    the server environment as-is."""
+def resolve_attempts(mode: str, custom: str):
+    """Return (attempts, error). attempts is a list of (label, proxy)
+    tried in order until one succeeds. proxy is a URL, "" for forced
+    direct (yt-dlp --proxy "" ignores proxy env vars), or None to
+    inherit the server environment as-is."""
     if mode == "direct":
-        return "", None
+        return [("直连", "")], None
     if mode == "custom":
         if not proxy_is_valid(custom):
             return None, "代理格式不对，或指向内网地址（本机代理请配在服务器 PROXY_URL 里）"
-        return custom, None
+        return [("临时代理", custom)], None
+    if mode == "pool":
+        pool = pool_proxies()
+        if not pool:
+            return None, "代理池暂时没有可用节点，稍后再试或换服务器默认"
+        return [("VPNGate代理池", p) for p in pool], None
     if mode == "default":
-        return (DEFAULT_PROXY or None), None
+        attempts = []
+        if DEFAULT_PROXY:
+            attempts.append(("住宅代理", DEFAULT_PROXY))
+        attempts += [("VPNGate代理池", p) for p in pool_proxies()[:3]]
+        return attempts or [("直连", None)], None
     return None, "代理模式不对"
 
 
@@ -126,36 +152,85 @@ def cleanup():
         time.sleep(300)
 
 
-def run_job(job_id: str, url: str, fmt: str, proxy=None):
+NON_RETRYABLE = ("Unsupported URL", "Video unavailable", "Private video",
+                 "Sign in to confirm your age", "not available in your country",
+                 "does not pass filter")
+
+
+def run_job(job_id: str, url: str, fmt: str, attempts):
     job = jobs[job_id]
     with sem:
         job["status"] = "running"
         out = DOWNLOAD_DIR / f"{job_id}.%(ext)s"
-        cmd = [YTDLP, "--no-playlist", "--no-warnings",
-               *(["--proxy", proxy] if proxy is not None else []),
-               "--max-filesize", f"{MAX_MB}M",
-               "--match-filter", f"duration <=? {MAX_MINUTES * 60}",
-               "--restrict-filenames", "-o", str(out),
-               "--print", "after_move:%(filepath)s",
-               *FORMATS[fmt], "--", url]
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            filepath = None
-            for line in proc.stdout:
-                line = line.strip()
-                m = re.search(r"\[download\]\s+([\d.]+%)", line)
-                if m:
-                    job["progress"] = m.group(1)
-                if line.startswith(str(DOWNLOAD_DIR)):
-                    filepath = line
-            proc.wait(timeout=1800)
-            if proc.returncode != 0 or not filepath or not Path(filepath).exists():
-                job.update(status="error", error="下载失败：链接不支持、视频过大/过长、代理不通，或站点要求登录验证。可先点「测试代理出口 IP」排查。")
-                return
-            job.update(status="done", path=filepath, filename=Path(filepath).name,
-                       size=Path(filepath).stat().st_size)
-        except Exception as e:  # noqa: BLE001
-            job.update(status="error", error=str(e)[:200])
+        last_error = ""
+        for label, proxy in attempts:
+            for partial in DOWNLOAD_DIR.glob(f"{job_id}.*"):
+                partial.unlink(missing_ok=True)
+            job.update(progress="", via=label, phase="解析链接中", pct=None,
+                       speed_bps=None, eta_s=None, downloaded=None,
+                       total=None, updated=time.time())
+            cmd = [YTDLP, "--no-playlist", "--no-warnings", "--newline",
+                   "--progress-template",
+                   "download:DLPROG %(progress.downloaded_bytes)s "
+                   "%(progress.total_bytes)s "
+                   "%(progress.total_bytes_estimate)s "
+                   "%(progress.speed)s %(progress.eta)s",
+                   *(["--proxy", proxy] if proxy is not None else []),
+                   "--max-filesize", f"{MAX_MB}M",
+                   "--match-filter", f"duration <=? {MAX_MINUTES * 60}",
+                   "--restrict-filenames", "-o", str(out),
+                   "--print", "after_move:%(filepath)s",
+                   *FORMATS[fmt], "--", url]
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True)
+                filepath = None
+                tail = []
+                for line in proc.stdout:
+                    line = line.strip()
+                    tail.append(line)
+                    if line.startswith("DLPROG "):
+                        parts = line.split()[1:]
+                        nums = []
+                        for p in parts:
+                            try:
+                                nums.append(float(p))
+                            except ValueError:
+                                nums.append(None)
+                        while len(nums) < 5:
+                            nums.append(None)
+                        downloaded, total, total_est, speed, eta = nums[:5]
+                        total = total or total_est
+                        job.update(phase="下载中", downloaded=downloaded,
+                                   total=total, speed_bps=speed, eta_s=eta,
+                                   updated=time.time())
+                        if downloaded and total:
+                            job["pct"] = round(downloaded / total * 100, 1)
+                            job["progress"] = f"{job['pct']}%"
+                    elif "[Merger]" in line:
+                        job.update(phase="合并音视频中", updated=time.time())
+                    elif "[ExtractAudio]" in line:
+                        job.update(phase="转音频中", updated=time.time())
+                    elif "[download] Destination" in line:
+                        job.update(phase="下载中", updated=time.time())
+                    if line.startswith(str(DOWNLOAD_DIR)):
+                        filepath = line
+                proc.wait(timeout=1800)
+                if proc.returncode == 0 and filepath and Path(filepath).exists():
+                    job.update(status="done", path=filepath,
+                               filename=Path(filepath).name,
+                               size=Path(filepath).stat().st_size)
+                    return
+                last_error = "\n".join(tail[-5:])
+                if any(p in last_error for p in NON_RETRYABLE):
+                    break
+            except Exception as e:  # noqa: BLE001
+                last_error = str(e)[:200]
+        job.update(status="error",
+                   error="下载失败：链接不支持、视频过大/过长、代理不通，或站点要求登录验证。可先点「测试代理出口 IP」排查。")
+
+
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -211,8 +286,12 @@ class Handler(BaseHTTPRequestHandler):
                     while chunk := f.read(1 << 20):
                         self.wfile.write(chunk)
                 return
-            return self.send_json(200, {k: job.get(k) for k in
-                                        ("status", "progress", "filename", "size", "error")})
+            return self.send_json(200, {**{k: job.get(k) for k in
+                                        ("status", "progress", "filename",
+                                         "size", "error", "via", "phase",
+                                         "pct", "speed_bps", "eta_s",
+                                         "downloaded", "total", "updated")},
+                                        "now": time.time()})
         return self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -226,16 +305,17 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length) or b"{}")
         except Exception:
             return self.send_json(400, {"error": "请求格式不对"})
-        proxy, err = resolve_proxy(str(data.get("proxy_mode", "default")),
-                                   str(data.get("proxy", "")).strip())
+        attempts, err = resolve_attempts(str(data.get("proxy_mode", "default")),
+                                         str(data.get("proxy", "")).strip())
         if err:
             return self.send_json(400, {"error": err})
         if path == "/api/proxy-test":
+            label, proxy = attempts[0]
             ip, err = test_proxy(proxy)
             if err:
                 return self.send_json(502, {"error": err})
-            mode = "走代理" if proxy else "直连"
-            return self.send_json(200, {"ip": ip, "mode": mode})
+            return self.send_json(200, {"ip": ip, "mode": label,
+                                        "pool_alive": len(pool_proxies())})
         url, fmt = str(data.get("url", "")), str(data.get("format", "mp4_720"))
         if fmt not in FORMATS:
             return self.send_json(400, {"error": "格式不支持"})
@@ -243,8 +323,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": "链接不对，或指向内网地址"})
         job_id = uuid.uuid4().hex
         with lock:
-            jobs[job_id] = {"status": "queued", "created": time.time(), "progress": ""}
-        threading.Thread(target=run_job, args=(job_id, url, fmt, proxy), daemon=True).start()
+            jobs[job_id] = {"status": "queued", "created": time.time(),
+                            "progress": "", "via": ""}
+        threading.Thread(target=run_job, args=(job_id, url, fmt, attempts),
+                         daemon=True).start()
         return self.send_json(202, {"id": job_id})
 
 

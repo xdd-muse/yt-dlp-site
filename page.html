@@ -63,7 +63,8 @@
     <div>
       <label>代理</label>
       <select id="pmode" onchange="document.getElementById('proxy').style.display=this.value==='custom'?'block':'none'">
-        <option value="default">服务器默认</option>
+        <option value="default">自动（住宅优先，失败切代理池）</option>
+        <option value="pool">代理池（VPNGate）</option>
         <option value="direct">直连</option>
         <option value="custom">临时填一个</option>
       </select>
@@ -84,7 +85,7 @@
     <a id="dl" href="#">⬇ 下载到本地</a>
   </div>
 
-  <p class="hint">文件在服务器保留 1 小时，过期自动删除</p>
+  <p class="hint">文件在服务器保留 2 小时，过期自动删除</p>
 </div>
 
 <script>
@@ -138,8 +139,20 @@ async function poll(id){
   }else if(j.status==='error'){
     showStatus(2,'失败：'+j.error,0,true);
   }else{
-    let pct=j.progress?parseFloat(j.progress):null;
-    showStatus(2,'服务器下载中… '+(j.progress||'解析链接中'),pct==null?30:Math.max(pct,5));
+    let parts=[(j.phase||'服务器下载中')];
+    if(j.pct!=null)parts.push(j.pct+'%');
+    if(j.downloaded&&j.total)parts.push((j.downloaded/1048576).toFixed(1)+' / '+(j.total/1048576).toFixed(1)+' MB');
+    else if(j.downloaded)parts.push('已下 '+(j.downloaded/1048576).toFixed(1)+' MB');
+    if(j.speed_bps)parts.push((j.speed_bps/1048576).toFixed(2)+' MB/s');
+    if(j.eta_s!=null&&j.eta_s>=0){
+      let m=Math.floor(j.eta_s/60),s=Math.round(j.eta_s%60);
+      parts.push('还剩约 '+(m>0?m+' 分 ':'')+s+' 秒');
+    }
+    if(j.via)parts.push('走'+j.via);
+    let stale=(j.now&&j.updated)?Math.round(j.now-j.updated):0;
+    let stuck=stale>45;
+    if(stuck)parts.push('已 '+stale+' 秒没新进度，可能卡住，稍等一会或换代理重试');
+    showStatus(2,parts.join(' · '),j.pct==null?30:Math.max(j.pct,3),stale>120);
     setTimeout(()=>poll(id),2000);
   }
 }
