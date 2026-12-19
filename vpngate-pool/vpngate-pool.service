@@ -1,0 +1,17 @@
+[Unit]
+Description=VPNGate proxy pool (5 verified YouTube-capable exits)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/vpngate-pool/pool.py
+Restart=always
+RestartSec=10
+Environment=POOL_SLOTS=5
+Environment=POOL_CHECK_INTERVAL=300
+# 改成服务器自己的公网 IP（槽位出口必须与它不同才算数）
+#Environment=HOST_EGRESS=203.0.113.10
+
+[Install]
+WantedBy=multi-user.target
