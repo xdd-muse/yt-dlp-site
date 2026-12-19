@@ -1,0 +1,20 @@
+[Unit]
+Description=Private yt-dlp download site
+After=network.target
+
+[Service]
+# 改成实际部署目录和用户
+WorkingDirectory=/opt/yt-dlp-site
+ExecStart=/usr/bin/python3 /opt/yt-dlp-site/app.py
+Environment=ACCESS_TOKEN=CHANGE_ME_RANDOM_TOKEN
+Environment=HOST=127.0.0.1
+Environment=PORT=8765
+Environment=DOWNLOAD_DIR=/opt/yt-dlp-site/downloads
+# 可选：默认代理（自己的节点或本机 Clash），不用就删掉这行
+#Environment=PROXY_URL=socks5h://user:pass@host:1080
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

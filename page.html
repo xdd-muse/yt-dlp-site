@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>视频下载</title>
+<style>
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+       margin:0;min-height:100vh;padding:28px 16px;color:#1a1d26;
+       background:linear-gradient(160deg,#eef2ff 0%,#f7f7fb 55%,#fdf2f8 100%)}
+  .card{max-width:560px;margin:0 auto;background:#fff;border-radius:20px;
+        padding:28px 24px;box-shadow:0 12px 40px rgba(60,60,140,.12)}
+  h1{font-size:24px;margin:0 0 4px}
+  .sub{color:#6b7280;font-size:14px;margin:0 0 20px}
+  label{display:block;font-size:13px;color:#6b7280;margin:14px 0 6px}
+  input,select{width:100%;font-size:16px;padding:12px 14px;border:1.5px solid #e2e4ee;
+        border-radius:12px;background:#fafbff;color:#1a1d26;outline:none}
+  input:focus,select:focus{border-color:#6366f1;background:#fff}
+  .row{display:flex;gap:10px}
+  .row>div{flex:1}
+  button{width:100%;font-size:16px;font-weight:600;padding:13px;border:0;border-radius:12px;
+        cursor:pointer;margin-top:16px}
+  .ghost{background:#eef2ff;color:#4338ca}
+  .primary{background:linear-gradient(90deg,#6366f1,#8b5cf6);color:#fff}
+  button:active{transform:scale(.99)}
+  #status{display:none;margin-top:22px;border:1.5px solid #e2e4ee;border-radius:16px;padding:18px}
+  .steps{display:flex;justify-content:space-between;font-size:13px;color:#9ca3af;margin-bottom:12px}
+  .steps b{font-weight:600}
+  .steps .on{color:#4f46e5}
+  .steps .done{color:#16a34a}
+  .bar{height:10px;background:#eceef6;border-radius:99px;overflow:hidden}
+  .bar>i{display:block;height:100%;width:0;border-radius:99px;transition:width .5s;
+        background:linear-gradient(90deg,#6366f1,#a855f7)}
+  #stext{font-size:14px;color:#4b5563;margin:12px 0 0;word-break:break-all}
+  #dl{display:none;text-align:center;text-decoration:none;font-size:17px;font-weight:700;
+      color:#fff;background:linear-gradient(90deg,#16a34a,#22c55e);
+      padding:15px;border-radius:12px;margin-top:16px;box-shadow:0 8px 20px rgba(34,197,94,.35)}
+  .err{color:#dc2626!important}
+  .hint{font-size:12px;color:#9ca3af;text-align:center;margin-top:16px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>粘贴链接，下载视频</h1>
+  <p class="sub">服务器先下好，再存到你的手机或电脑</p>
+
+  <label>访问口令</label>
+  <input id="token" type="password" placeholder="输入口令（会记住）">
+
+  <label>视频链接</label>
+  <input id="url" placeholder="https://www.youtube.com/watch?v=...">
+
+  <div class="row">
+    <div>
+      <label>格式</label>
+      <select id="fmt">
+        <option value="mp4_720">MP4 720p（推荐）</option>
+        <option value="mp4_best">MP4 最高画质</option>
+        <option value="mp3">只要音频 MP3</option>
+      </select>
+    </div>
+    <div>
+      <label>代理</label>
+      <select id="pmode" onchange="document.getElementById('proxy').style.display=this.value==='custom'?'block':'none'">
+        <option value="default">服务器默认</option>
+        <option value="direct">直连</option>
+        <option value="custom">临时填一个</option>
+      </select>
+    </div>
+  </div>
+  <input id="proxy" style="display:none;margin-top:10px"
+         placeholder="socks5h://user:pass@host:1080 或 http://host:7890">
+
+  <button class="ghost" onclick="testProxy()">测试代理出口 IP</button>
+  <button class="primary" onclick="go()">开始下载</button>
+
+  <div id="status">
+    <div class="steps">
+      <b id="s1">① 已提交</b><b id="s2">② 服务器下载中</b><b id="s3">③ 完成</b>
+    </div>
+    <div class="bar"><i id="fill"></i></div>
+    <p id="stext"></p>
+    <a id="dl" href="#">⬇ 下载到本地</a>
+  </div>
+
+  <p class="hint">文件在服务器保留 1 小时，过期自动删除</p>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const DEMO=location.protocol==='file:'||new URLSearchParams(location.search).has('demo');
+$('token').value=localStorage.getItem('t')||'';
+$('proxy').value=localStorage.getItem('p')||'';
+function save(){localStorage.setItem('t',$('token').value);localStorage.setItem('p',$('proxy').value);}
+function proxyBody(){return{proxy_mode:$('pmode').value,proxy:$('proxy').value.trim()};}
+function showStatus(step,text,pct,isErr){
+  $('status').style.display='block';
+  ['s1','s2','s3'].forEach((id,i)=>{
+    $(id).className=i<step-1?'done':(i===step-1?'on':'');
+  });
+  if(step===3)$('s3').className='done';
+  if(pct!=null)$('fill').style.width=pct+'%';
+  $('stext').textContent=text;
+  $('stext').className=isErr?'err':'';
+}
+async function testProxy(){
+  save();showStatus(1,'测试代理中…',10);
+  if(DEMO){setTimeout(()=>showStatus(1,'示例：代理通，出口 IP：203.0.113.8（走代理）',100),600);return;}
+  let r=await fetch('/api/proxy-test',{method:'POST',
+    headers:{'Content-Type':'application/json','X-Access-Token':$('token').value},
+    body:JSON.stringify(proxyBody())});
+  let j=await r.json();
+  if(r.ok)showStatus(1,'代理通，出口 IP：'+j.ip+'（'+j.mode+'）',100);
+  else showStatus(1,'代理不通：'+(j.error||'失败'),0,true);
+}
+async function go(){
+  save();$('dl').style.display='none';
+  if(!$('url').value.trim()&&!DEMO){showStatus(1,'先粘贴视频链接',0,true);return;}
+  showStatus(1,'提交中…',5);
+  if(DEMO){demoRun();return;}
+  let r=await fetch('/api/jobs',{method:'POST',
+    headers:{'Content-Type':'application/json','X-Access-Token':$('token').value},
+    body:JSON.stringify({url:$('url').value.trim(),format:$('fmt').value,...proxyBody()})});
+  let j=await r.json();
+  if(!r.ok){showStatus(1,j.error||'提交失败',0,true);return;}
+  poll(j.id);
+}
+async function poll(id){
+  let r=await fetch('/api/jobs/'+id,{headers:{'X-Access-Token':$('token').value}});
+  let j=await r.json();
+  if(j.status==='done'){
+    let mb=j.size?(j.size/1048576).toFixed(1)+' MB':'';
+    showStatus(3,'服务器已下好：'+j.filename+'（'+mb+'），点下面按钮存到本地',100);
+    let a=$('dl');
+    a.href='/api/jobs/'+id+'/file?token='+encodeURIComponent($('token').value);
+    a.style.display='block';
+  }else if(j.status==='error'){
+    showStatus(2,'失败：'+j.error,0,true);
+  }else{
+    let pct=j.progress?parseFloat(j.progress):null;
+    showStatus(2,'服务器下载中… '+(j.progress||'解析链接中'),pct==null?30:Math.max(pct,5));
+    setTimeout(()=>poll(id),2000);
+  }
+}
+function demoRun(){
+  let p=0;
+  let t=setInterval(()=>{
+    p+=20;
+    if(p>=100){clearInterval(t);
+      showStatus(3,'服务器已下好：video.mp4（18.4 MB），点下面按钮存到本地',100);
+      let a=$('dl');a.href='#';a.style.display='block';
+      a.onclick=e=>{e.preventDefault();$('stext').textContent='这是示例站，真站点点这里就把文件存到本地了。';};
+    }else showStatus(2,'服务器下载中… '+p+'%',p);
+  },700);
+}
+</script>
+</body>
+</html>
