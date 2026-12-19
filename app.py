@@ -182,11 +182,13 @@ def run_job(job_id: str, url: str, fmt: str, attempts):
                    "--print", "after_move:%(filepath)s",
                    *FORMATS[fmt], "--", url]
             try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True)
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1,
+                    env={**os.environ, "PYTHONUNBUFFERED": "1"})
                 filepath = None
                 tail = []
-                for line in proc.stdout:
+                for line in iter(proc.stdout.readline, ""):
                     line = line.strip()
                     tail.append(line)
                     if line.startswith("DLPROG "):
